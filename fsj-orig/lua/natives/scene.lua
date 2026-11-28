@@ -867,6 +867,7 @@ function CGameScene:SpawnAI(nAIID)
 		end end
 		if ok then
 			local id = self:AllocObjectID(true)
+			-- 临时名称，应读取 /config/name.txt
 			local names = { "小粉刷", "油漆匠", "涂鸦王", "刷刷刷", "彩虹侠", "大漆桶", "墙绘师", "喷漆手", "调色盘", "滚筒哥" }
 			local ctx = self:CreatePlayerContex(0, 0, 0, 0, 0, 0, {}, 0, 1, {}, {}, names[(id % #names) + 1] .. id, 0, 1)
 			local p = self:AddPlayer(id, ctx, CPos16:new(x * NODE + 8, y * NODE + 8), 80)
