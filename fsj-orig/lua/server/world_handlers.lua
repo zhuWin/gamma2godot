@@ -381,7 +381,7 @@ local function defaults()
 		headIcon = 1,
 		exp = 0,
 		level = 1,
-		stars = 0,
+		stars = 7,
 		curSkin = 1,
 		curMusic = music_id,
 		curSkill = 3,
@@ -406,11 +406,12 @@ local function defaults()
 		treasureBoxes = {},
 		settings = {},
 		scores = {
-			endless = 0,
-			limit = 0,
-			team = 0,
+			endless = 10000,
+			limit = 10000,
+			team = 5000,
 			race = 0,
 		},
+		goldStarterApplied = true,
 		-- offline: team mode counts as unlocked (eFE_GetTeamModeOpenPrize = 3) so the skill page opens,
 		-- and first-time skill guide popup (eFE_ShowSkillDirections = 9) is marked seen (still accessible via '?').
 		firstEvents = { ["3"] = 1, ["9"] = 1 },
@@ -470,6 +471,12 @@ local function ensure_profile()
 	end
 	if p.firstEvents["3"] == nil and p.firstEvents[3] == nil then p.firstEvents["3"] = 1 end   -- see default profile
 	if p.firstEvents["9"] == nil and p.firstEvents[9] == nil then p.firstEvents["9"] = 1 end
+	if not p.goldStarterApplied then
+		p.goldStarterApplied = true
+		if number(p.stars, 0) < 7 then p.stars = 7 end
+		if number(p.scores.endless, 0) < 10000 then p.scores.endless = 10000 end
+		if number(p.scores.limit, 0) < 10000 then p.scores.limit = 10000 end
+	end
 	if number(p.curSkill, 0) <= 0 then p.curSkill = 3 end
 	if number(p.curMusic, 0) < 100 then p.curMusic = 121 end
 	if type(p.owned.music) == "table" then
@@ -502,6 +509,94 @@ function FakeWorld.Save()
 			Host:write_text("user://profile.json", text)
 		end)
 	end
+end
+
+local TIER_NAMES = { "青铜", "白银", "黄金", "铂金", "钻石", "大师", "宗师", "王者" }
+local star_table_cache = nil
+
+local function load_star_table()
+	if star_table_cache then return star_table_cache end
+	star_table_cache = {}
+	local raw = Host and type(Host.read_text) == "function" and Host:read_text("config/starlevel.txt") or ""
+	if type(raw) ~= "string" or raw == "" then return star_table_cache end
+	raw = raw:gsub("^\239\187\191", ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+	local header = nil
+	for line in (raw .. "\n"):gmatch("(.-)\n") do
+		if line ~= "" then
+			local cells = {}
+			for cell in (line .. "\t"):gmatch("(.-)\t") do cells[#cells + 1] = cell end
+			if not header then
+				header = cells
+			else
+				local row = {}
+				for i, key in ipairs(header) do row[key] = cells[i] or "" end
+				local all_star = tonumber(row.nAllStar)
+				if all_star ~= nil then star_table_cache[all_star] = row end
+			end
+		end
+	end
+	return star_table_cache
+end
+
+local function star_row_for(stars)
+	local tbl = load_star_table()
+	local key = math.max(0, math.min(72, math.floor(number(stars, 0))))
+	if tbl[key] then return tbl[key] end
+	for k = key, 0, -1 do
+		if tbl[k] then return tbl[k] end
+	end
+	return nil
+end
+
+function FakeWorld.GetLadderStars()
+	local profile = ensure_profile()
+	return math.max(0, math.floor(number(profile.stars, 0)))
+end
+
+function FakeWorld.GetRankInfo(stars)
+	local s = stars ~= nil and math.max(0, math.floor(number(stars, 0))) or FakeWorld.GetLadderStars()
+	local row = star_row_for(s)
+	local tier = row and math.max(1, math.min(8, math.floor(number(row.nBigLevel, 1)))) or 1
+	local name = TIER_NAMES[tier] or "青铜"
+	local ok_cfg, cfg = pcall(function() return CStarLevelConfig and CStarLevelConfig:Inst() end)
+	if ok_cfg and cfg and type(cfg.GetName) == "function" then
+		local ok_n, exact = pcall(cfg.GetName, cfg, s)
+		if ok_n and type(exact) == "string" and exact ~= "" then name = exact end
+	end
+	return { stars = s, tier = tier, name = name, row = row }
+end
+
+function FakeWorld.ApplyMatchRank(rank)
+	local profile = ensure_profile()
+	local before = math.max(0, math.floor(number(profile.stars, 0)))
+	local r = math.max(1, math.min(10, math.floor(number(rank, 10))))
+	local row = star_row_for(before)
+	local delta = 0
+	if row then
+		delta = math.floor(number(row["nL" .. tostring(r)], 0))
+	else
+		delta = r <= 2 and 1 or (r >= 7 and -1 or 0)
+	end
+	local after = math.max(0, before + delta)
+	profile.stars = after
+	FakeWorld.Save()
+	local db = g_App and g_App.m_CharContext
+	local base = db and db.m_CharBaseData
+	if base then
+		if type(base.SetAllStar) == "function" then pcall(base.SetAllStar, base, after) end
+		if type(base.SetLadderStarChangeTime) == "function" then pcall(base.SetLadderStarChangeTime, base, os.time()) end
+	end
+	local season = value(db, "m_SeasonStarNum")
+	if season then
+		local count = get_data_max(season, 36)
+		local cur_season = (g_App and type(g_App.GetCurLadderSeason) == "function" and tonumber(g_App:GetCurLadderSeason())) or 0
+		set_data(season, cur_season % math.max(1, count), after)
+		set_data(season, 0, after)
+	end
+	local gs = g_App and g_App.GetGameStart and g_App:GetGameStart()
+	if gs and type(gs.RefreshLadder) == "function" then pcall(gs.RefreshLadder, gs) end
+	local info = FakeWorld.GetRankInfo(after)
+	return { before = before, after = after, delta = after - before, tier = info.tier, name = info.name }
 end
 
 local function class_named(name)
@@ -1051,9 +1146,11 @@ function FakeWorld.FillPlayerDB(db, profile)
 
 	local season = value(db, "m_SeasonStarNum")
 	if season then
-		local count = get_data_max(season, 36)
+		local count = math.max(1, get_data_max(season, 36))
+		local cur_season = (g_App and type(g_App.GetCurLadderSeason) == "function" and tonumber(g_App:GetCurLadderSeason())) or 0
+		local cur_idx = cur_season % count
 		for i = 0, count - 1 do
-			set_data(season, i, i == 0 and number(profile.stars, 0) or 0)
+			set_data(season, i, (i == 0 or i == cur_idx) and number(profile.stars, 0) or 0)
 		end
 	end
 
@@ -1488,7 +1585,7 @@ end
 H.CCheckEnterRoom = function(conn, msg)
 	respond(conn, "CAnswerCheckEnterRoom", {
 		m_nRoomType = message_id(msg, "m_nRoomType"),
-		m_nResult = 1,
+		m_nResult = 0,
 	})
 end
 
@@ -1900,19 +1997,84 @@ end
 H.CAlterPlayerInfo = H.CAlterPlayerInfo or function()
 end
 
-H.CCreateTeam = function()
+local active_team_type = nil
+
+local function build_local_team(nType)
+	local b = g_App and g_App.m_CharContext and g_App.m_CharContext.m_CharBaseData
+	local account_id = (g_App and g_App.GetAccountID and g_App:GetAccountID()) or 10001
+	local nick = (b and b.GetNickName and b:GetNickName()) or "player"
+	local head_icon = math.max(0, ((b and b.GetCurHeadIcon and b:GetCurHeadIcon()) or 1) - 1)
+	local star = (b and b.GetCurLadderStar and b:GetCurLadderStar()) or 1
+	local skill_id = (SceneSkills and SceneSkills.selected) or (b and b.GetSkillID and b:GetSkillID()) or 1
+	if not (g_tblTabFile and g_tblTabFile.skill and g_tblTabFile.skill[skill_id]) then skill_id = 1 end
+	return {
+		nTeamID = 100001,
+		nType = nType,
+		nCount = 1,
+		members = {
+			[0] = {
+				nAccountID = account_id,
+				szName = nick,
+				nCurHeadIcon = head_icon,
+				nCurLadderStar = star,
+				nSkillID = skill_id,
+				bCaptain = true,
+				bReady = true,
+				nPos = 0,
+			},
+		},
+	}
+end
+
+H.CCreateTeam = function(_conn, msg)
+	local nType = msg and msg.nType or eMRT_Team or 1
+	active_team_type = nType
+	local gs = g_App and g_App.GetGameStart and g_App:GetGameStart()
+	local wnd = gs and gs.GetTeamWnd and gs:GetTeamWnd(nType)
+	if wnd and wnd.OnSyncTeamInfo then
+		wnd:OnSyncTeamInfo(build_local_team(nType))
+	elseif SceneMatch and SceneMatch.Start then
+		SceneMatch.Start()
+	end
 end
 
 H.CJoinTeam = function()
 end
 
 H.CStartMatchTeam = function()
+	local gs = g_App and g_App.GetGameStart and g_App:GetGameStart()
+	if gs and active_team_type ~= nil and gs.GetTeamWnd then
+		local wnd = gs:GetTeamWnd(active_team_type)
+		if wnd and wnd.ShowWnd then wnd:ShowWnd(false) end
+	end
+	if g_App and g_App.WaitMsg then g_App:WaitMsg(false) end
+	if SceneMatch and SceneMatch.Start then
+		SceneMatch.Start()
+	end
 end
 
 H.CStopMatchTeam = function()
+	local gs = g_App and g_App.GetGameStart and g_App:GetGameStart()
+	if gs and active_team_type ~= nil and gs.GetTeamWnd then
+		local wnd = gs:GetTeamWnd(active_team_type)
+		if wnd and wnd.OnStopMatch then wnd:OnStopMatch() end
+	end
 end
 
-H.CLeaveTeam = function()
+H.CLeaveTeam = function(_conn, msg)
+	local gs = g_App and g_App.GetGameStart and g_App:GetGameStart()
+	if msg and msg.bCreateNewTeam and active_team_type ~= nil then
+		local wnd = gs and gs.GetTeamWnd and gs:GetTeamWnd(active_team_type)
+		if wnd and wnd.OnSyncTeamInfo then
+			wnd:OnSyncTeamInfo(build_local_team(active_team_type))
+			return
+		end
+	end
+	if gs and active_team_type ~= nil and gs.GetTeamWnd then
+		local wnd = gs:GetTeamWnd(active_team_type)
+		if wnd and wnd.ShowWnd then wnd:ShowWnd(false) end
+	end
+	active_team_type = nil
 end
 
 H.CQueryChangeMatchPos = function()
