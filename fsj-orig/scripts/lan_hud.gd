@@ -17,10 +17,83 @@ var status_label: Label
 var opened := false
 var _poll_left := 0.0
 var _cached_replay: Control = null
+var _cached_login_btn: Control = null
 var _last_replay_is_client: int = -1
+var _login_anim_t: float = 0.0
+var _login_btn_scale: float = 1.0
+var _lan_btn_scale: float = 1.0
+var _login_hovered: bool = false
+var _login_pressed: bool = false
+var _login_signals_bound: bool = false
 const INK := Color("14364b")
 const CREAM := Color("fff8df")
 var font: Font = preload("res://fonts/ZCOOLKuaiLe-Regular.ttf")
+
+class LoginButtonSheen extends Control:
+	var phase: float = 0.0
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		clip_contents = true
+
+	func _draw() -> void:
+		# Periodic soft diagonal light sweep across the button face (0.0..1.0 active window).
+		if phase < 0.0 or phase > 1.0:
+			return
+		var w := size.x
+		var h := size.y
+		var cx := lerpf(-48.0, w + 48.0, phase)
+		var alpha := sin(phase * PI) * 0.28
+		var slant := 18.0
+		var half_w := 18.0
+		var poly := PackedVector2Array([
+			Vector2(cx - half_w + slant, 5.0),
+			Vector2(cx + half_w + slant, 5.0),
+			Vector2(cx + half_w - slant, h - 10.0),
+			Vector2(cx - half_w - slant, h - 10.0),
+		])
+		draw_colored_polygon(poly, Color(1.0, 1.0, 1.0, alpha))
+
+class NativeLoginButton extends Button:
+	var _tex: Texture2D = preload("res://assets/tex/fs_jm002.png")
+	var _sys_font: SystemFont = null
+	var _caption: String = ""
+
+	func _init(caption_text: String) -> void:
+		_caption = caption_text
+		text = ""
+		flat = true
+		focus_mode = Control.FOCUS_NONE
+		_sys_font = SystemFont.new()
+		_sys_font.font_names = ["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei"]
+		var empty := StyleBoxEmpty.new()
+		for k in ["normal", "hover", "pressed", "focus", "disabled"]:
+			add_theme_stylebox_override(k, empty)
+
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_MOUSE_ENTER or what == NOTIFICATION_MOUSE_EXIT:
+			queue_redraw()
+
+	func _draw() -> void:
+		if _tex == null:
+			return
+		var down := is_pressed()
+		var hover := is_hovered() and not down
+		var top_y := 6.0 if down else 1.0
+		var bot_y := 101.0 if down else 102.0
+		var h := bot_y - top_y
+		var w := size.x
+		var tint := Color(1.06, 1.06, 1.06, 1.0) if hover else Color.WHITE
+		# Exact 3-slice coordinates from login.json -> denglu (fs_jm002.tex)
+		draw_texture_rect_region(_tex, Rect2(0.0, top_y, 20.0, h), Rect2(229.0, 8.0, 20.0, 117.0), tint)
+		draw_texture_rect_region(_tex, Rect2(20.0, top_y, maxf(0.0, w - 40.0), h), Rect2(252.0, 8.0, 1.0, 117.0), tint)
+		draw_texture_rect_region(_tex, Rect2(w - 20.0, top_y, 20.0, h), Rect2(257.0, 8.0, 20.0, 117.0), tint)
+		var fsize := 28
+		var tsize := _sys_font.get_string_size(_caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize)
+		var tx := (w - tsize.x) * 0.5
+		var ty := (8.0 + 49.0 * 0.5) + (_sys_font.get_ascent(fsize) - _sys_font.get_descent(fsize)) * 0.5 + (4.0 if down else 0.0)
+		draw_string(_sys_font, Vector2(tx, ty), _caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color("fffef2"))
 
 func style(fill: Color) -> StyleBoxFlat:
 	var box := StyleBoxFlat.new()
@@ -80,8 +153,16 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	z_index = 3100
-	entry = button(self, "局域网联机", Vector2(485, 628), Vector2(188, 64), func(): opened = true)
+	entry = NativeLoginButton.new("局域网联机")
 	entry.name = "LanEntryButton"
+	entry.position = Vector2(652, 581)
+	entry.size = Vector2(183, 75)
+	entry.pivot_offset = entry.size * 0.5
+	entry.pressed.connect(func(): opened = true)
+	var lan_sheen := LoginButtonSheen.new()
+	lan_sheen.name = "LoginButtonSheen"
+	entry.add_child(lan_sheen)
+	add_child(entry)
 	entry.hide()
 	layer = ColorRect.new()
 	layer.color = Color(0.025, 0.08, 0.15, 0.72)
@@ -118,7 +199,57 @@ func _ready() -> void:
 	layer.hide()
 	if "--lan" in OS.get_cmdline_user_args() or OS.has_feature("lan_build"): opened = true
 
+func _ensure_login_btn_fx(btn: Control) -> void:
+	if btn == null or not is_instance_valid(btn):
+		return
+	btn.pivot_offset = btn.size * 0.5
+	if btn.get_node_or_null("LoginButtonSheen") == null:
+		var sheen := LoginButtonSheen.new()
+		sheen.name = "LoginButtonSheen"
+		btn.add_child(sheen)
+	if not _login_signals_bound:
+		_login_signals_bound = true
+		btn.mouse_entered.connect(func(): _login_hovered = true)
+		btn.mouse_exited.connect(func(): _login_hovered = false; _login_pressed = false)
+		btn.gui_input.connect(func(ev: InputEvent):
+			if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_LEFT:
+				_login_pressed = ev.pressed
+			elif ev is InputEventScreenTouch:
+				_login_pressed = ev.pressed)
+
+func _animate_login_buttons(delta: float) -> void:
+	if not entry.visible:
+		return
+	_login_anim_t += delta
+	var k := 1.0 - exp(-22.0 * delta)
+	var breath := 1.0 + 0.018 * sin(_login_anim_t * 2.6)
+	var sweep_cycle := fmod(_login_anim_t, 3.2)
+	var login_phase := sweep_cycle / 0.65 if sweep_cycle < 0.65 else -1.0
+	var lan_sweep := fmod(_login_anim_t + 0.25, 3.2)
+	var lan_phase := lan_sweep / 0.65 if lan_sweep < 0.65 else -1.0
+
+	if _cached_login_btn != null and is_instance_valid(_cached_login_btn) and _cached_login_btn.is_visible_in_tree():
+		_ensure_login_btn_fx(_cached_login_btn)
+		var target_s := 0.93 if _login_pressed else (1.06 if _login_hovered else breath)
+		_login_btn_scale = lerpf(_login_btn_scale, target_s, k)
+		_cached_login_btn.scale = Vector2(_login_btn_scale, _login_btn_scale)
+		_cached_login_btn.modulate = Color(1.07, 1.07, 1.07, 1.0) if (_login_hovered and not _login_pressed) else Color.WHITE
+		var ls := _cached_login_btn.get_node_or_null("LoginButtonSheen") as LoginButtonSheen
+		if ls != null:
+			ls.phase = login_phase
+			ls.queue_redraw()
+
+	entry.pivot_offset = entry.size * 0.5
+	var lan_target := 0.93 if entry.is_pressed() else (1.06 if entry.is_hovered() else breath)
+	_lan_btn_scale = lerpf(_lan_btn_scale, lan_target, k)
+	entry.scale = Vector2(_lan_btn_scale, _lan_btn_scale)
+	var es := entry.get_node_or_null("LoginButtonSheen") as LoginButtonSheen
+	if es != null:
+		es.phase = lan_phase
+		es.queue_redraw()
+
 func _process(delta: float) -> void:
+	_animate_login_buttons(delta)
 	_poll_left -= delta
 	if _poll_left > 0.0: return
 	_poll_left = 0.1
@@ -127,8 +258,18 @@ func _process(delta: float) -> void:
 	var should_show := not in_game and (opened or connected)
 	if layer.visible != should_show:
 		layer.visible = should_show
-	if entry.visible:
-		entry.visible = false
+	if _cached_login_btn == null or not is_instance_valid(_cached_login_btn):
+		_cached_login_btn = get_parent().find_child("denglu", true, false) as Control
+	var on_login := _cached_login_btn != null and _cached_login_btn.is_visible_in_tree()
+	var show_entry := not in_game and not should_show and on_login
+	if show_entry:
+		# Pair 登录 (left) and 局域网联机 (right) symmetrically on the 1280px login baseline.
+		if absf(_cached_login_btn.position.x - 549.0) < 2.0:
+			_cached_login_btn.position.x = 445.0
+		entry.position = Vector2(652, 581)
+		entry.size = Vector2(183, 75)
+	if entry.visible != show_entry:
+		entry.visible = show_entry
 	if should_show:
 		nick.editable = not connected
 		ip.editable = not connected
