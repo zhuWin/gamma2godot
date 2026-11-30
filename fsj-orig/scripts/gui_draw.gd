@@ -352,14 +352,15 @@ static func decode_image(raw: Dictionary, textures: Array = []) -> Dictionary:
 	var hue := 0.0
 	if raw.has("saturation"):
 		saturation = number(raw["saturation"], 1.0)
-	elif raw.get("param_0x24_raw_u8") != null:
-		# ASSUMPTION: serialized saturation is a percentage, with 100 neutral.
-		saturation = number(raw["param_0x24_raw_u8"], 100.0) / 100.0
 	if raw.has("hue"):
 		hue = number(raw["hue"])
-	elif raw.get("param_0x28_raw_i8") != null:
-		# ASSUMPTION: serialized signed hue is in degrees.
-		hue = number(raw["param_0x28_raw_i8"])
+
+	# `param_0x24_raw_u8` is the per-image alpha byte (0..255), not hue or
+	# saturation. Treating 255 as "255% saturation" oversaturated every GUI
+	# image, and treating alpha=0 overlays as visible darkened the whole frame.
+	var image_alpha := 1.0
+	if raw.get("param_0x24_raw_u8") != null:
+		image_alpha = clampf(number(raw["param_0x24_raw_u8"], 255.0) / 255.0, 0.0, 1.0)
 
 	result["source_rect"] = source
 	result["destination_rect"] = destination
@@ -374,6 +375,7 @@ static func decode_image(raw: Dictionary, textures: Array = []) -> Dictionary:
 	result["uv_density"] = density
 	result["saturation"] = saturation
 	result["hue"] = hue
+	result["image_alpha"] = image_alpha
 	result["tile_rect"] = rect_edges(raw.get("tile_rect", raw.get("_gui_tile_rect", source)))
 	return result
 
@@ -805,6 +807,14 @@ static func build_rect_commands(
 		var source := rect_edges(item.get("source_rect", {}))
 		var flags := integer(item.get("draw_flags", 0)) & 0xffff
 		var image_color := integer(item.get("color_or_flags_u32", 0xffffffff)) & 0xffffffff
+		var image_alpha := clampf(number(item.get("image_alpha", 1.0), 1.0), 0.0, 1.0)
+		# DeepSeek (2026-12): the serialized alpha byte is only an opacity
+	# when u[1] bit 0 is set.
+		# HUD/modal backgrounds often use u[1]&1 == 0 and rely on the ARGB
+		# alpha in color_or_flags_u32; multiplying it would erase them.
+		if (flags & 1) != 0 and image_alpha < 1.0:
+			var alpha := int((image_color >> 24) & 0xff) * image_alpha
+			image_color = (image_color & 0x00ffffff) | (int(alpha) << 24)
 		var multiplier := call_multiply & 0xffffffff
 		var addition := call_add & 0xffffffff
 		var texture: Texture2D = item.get("texture") as Texture2D
