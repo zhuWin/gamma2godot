@@ -400,6 +400,7 @@ func _apply_style() -> void:
 	# Clip scrollable list/scrollpanes to their authored bounds so scrolled rows
 	# and 3D SubViewportContainer previews never bleed over headers or Return buttons.
 	clip_contents = _is_list() or class_of() == "CGScrollPane" or _is_rich()
+	clip_contents = _is_list() or class_of() == "CGScrollPane" or _is_rich()
 	# ASSUMPTION: the native TOPMOST sibling partition maps to this z band.
 	z_index = 1 if (style_flags & GuiDraw.WS_TOPMOST) != 0 else 0
 
@@ -618,6 +619,11 @@ func get_vertical_scroll_max() -> float:
 		for row_index in range(list_rows.size()):
 			content_height += _row_height(row_index)
 		return maxf(0.0, content_height - size.y)
+
+	if _is_rich():
+		var segments := _parse_rich_segments(wnd_text)
+		var layout := _layout_rich_text(segments, maxf(size.x - 2.0, 32.0))
+		return maxf(0.0, float(layout["height"]) - size.y)
 
 	if _is_rich():
 		var segments := _parse_rich_segments(wnd_text)
@@ -1429,8 +1435,81 @@ func _layout_rich_text(segments: Array, max_width: float) -> Dictionary:
 	var lines: Array = []
 	var line := _new_rich_line(base_size, font)
 	lines.append(line)
+func _read_rich_hex(source: String, start: int, max_digits: int = 8) -> Dictionary:
+	var n := 0
+	while n < max_digits and start + n < source.length():
+		var ch := source.substr(start + n, 1)
+		if "0123456789abcdefABCDEF".find(ch) < 0:
+			break
+		n += 1
+	if n != 6 and n != 8:
+		return {"len": 0, "argb": 0}
+	var hex := source.substr(start, n)
+	if n == 6:
+		hex = "FF" + hex
+	return {"len": n, "argb": hex.hex_to_int()}
+
+
+func _flush_rich_run(result: Array, buffer: String, style: Dictionary) -> void:
+	if buffer == "":
+		return
+	result.append({
+		"text": buffer,
+		"color": style["color"],
+		"edge": style["edge"],
+		"font_size": int(style["font_size"]),
+		"underline": bool(style["underline"]),
+		"link": str(style["link"]),
+	})
+
+
+func _new_rich_line(base_size: int, font: Font) -> Dictionary:
+	return {
+		"runs": [],
+		"width": 0.0,
+		"ascent": font.get_ascent(base_size),
+		"height": font.get_height(base_size) + 2.0,
+	}
+
+
+func _append_rich_run(
+	line: Dictionary, text: String, width: float, run: Dictionary, font: Font
+) -> void:
+	if text == "":
+		return
+	var fs := int(run["font_size"])
+	line["runs"].append({
+		"text": text,
+		"width": width,
+		"color": run["color"],
+		"edge": run["edge"],
+		"font_size": fs,
+		"underline": bool(run["underline"]),
+		"link": str(run["link"]),
+	})
+	line["width"] = float(line["width"]) + width
+	line["ascent"] = maxf(float(line["ascent"]), font.get_ascent(fs))
+	line["height"] = maxf(float(line["height"]), font.get_height(fs) + 2.0)
+
+
+func _layout_rich_text(segments: Array, max_width: float) -> Dictionary:
+	var font := _font()
+	var base_size := _font_size()
+	var lines: Array = []
+	var line := _new_rich_line(base_size, font)
+	lines.append(line)
 
 	for segment in segments:
+		var fs := int(segment.get("font_size", 0))
+		if fs <= 0:
+			fs = base_size
+		var run := {
+			"color": segment.get("color", _WHITE),
+			"edge": segment.get("edge", Color(0, 0, 0, 0)),
+			"font_size": fs,
+			"underline": bool(segment.get("underline", false)),
+			"link": str(segment.get("link", "")),
+		}
 		var fs := int(segment.get("font_size", 0))
 		if fs <= 0:
 			fs = base_size
@@ -1503,7 +1582,12 @@ func _draw_rich_text() -> void:
 		var line_width := float(line_entry["width"])
 		var x := 2.0
 		if (align_bits & WS_TEXTXC) != 0:
+		var x := 2.0
+		if (align_bits & WS_TEXTXC) != 0:
 			x = (size.x - line_width) * 0.5
+		elif (align_bits & WS_TEXTXR) != 0:
+			x = size.x - line_width - 2.0
+		var baseline := line_top + float(line_entry["ascent"])
 		elif (align_bits & WS_TEXTXR) != 0:
 			x = size.x - line_width - 2.0
 		var baseline := line_top + float(line_entry["ascent"])
@@ -1536,8 +1620,36 @@ func _draw_rich_text() -> void:
 				if not rich_links.has(link_id):
 					rich_links.append(link_id)
 				unit_id = rich_links.find(link_id) + 1
+			var fs := int(run["font_size"])
+			var run_color: Color = run["color"]
+			var run_edge: Color = run["edge"]
+			var color := _fade_text_color(run_color)
+			var edge := _fade_text_color(run_edge)
+			var clip_w := maxf(size.x - maxf(x, 0.0), 1.0)
+			if edge.a > 0.0:
+				draw_string_outline(
+					font, Vector2(x, baseline), text,
+					HORIZONTAL_ALIGNMENT_LEFT, clip_w, fs, 1, edge
+				)
+			draw_string(
+				font, Vector2(x, baseline), text,
+				HORIZONTAL_ALIGNMENT_LEFT, clip_w, fs, color
+			)
+			if bool(run["underline"]):
+				draw_line(
+					Vector2(x, baseline + 2.0), Vector2(x + width, baseline + 2.0),
+					color, 1.0, true
+				)
+			var unit_id := 0
+			var link_id := str(run["link"])
+			if link_id != "":
+				if not rich_links.has(link_id):
+					rich_links.append(link_id)
+				unit_id = rich_links.find(link_id) + 1
 			if unit_id > 0:
 				rich_hit_rects.append({
+					"rect": Rect2(x, line_top, width, line_height),
+					"unit": unit_id,
 					"rect": Rect2(x, line_top, width, line_height),
 					"unit": unit_id,
 				})
@@ -1557,8 +1669,19 @@ func _parse_rich_segments(source: String) -> Array:
 		"link": "",
 	}
 	var stack: Array = []
+	var default_edge := _get_text_secondary_color(false)
+	var style := {
+		"color": default_color,
+		"edge": default_edge,
+		"font_size": 0,
+		"underline": false,
+		"link": "",
+	}
+	var stack: Array = []
 	var buffer := ""
 	var index := 0
+	_rich_align_bits = 0
+	_rich_has_align = false
 	_rich_align_bits = 0
 	_rich_has_align = false
 
@@ -1683,7 +1806,149 @@ func _parse_rich_segments(source: String) -> Array:
 			style["underline"] = not bool(style["underline"])
 			index += 2
 			continue
+		if source.substr(index, 1) != "#" or index + 1 >= source.length():
+			buffer += source.substr(index, 1)
+			index += 1
+			continue
 
+		var marker := source.substr(index, 2)
+		var tag := source.substr(index + 1, 1)
+
+		if marker == "##":
+			buffer += "#"
+			index += 2
+			continue
+
+		if marker == "#r":
+			buffer += "\n"
+			index += 2
+			continue
+
+		if marker == "#n":
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			style["color"] = default_color
+			style["edge"] = default_edge
+			style["underline"] = false
+			style["link"] = ""
+			index += 2
+			continue
+
+		if marker == "#{":
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			stack.append(style.duplicate(true))
+			index += 2
+			continue
+
+		if marker == "#}":
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			if not stack.is_empty():
+				style = stack.pop_back()
+			index += 2
+			continue
+
+		if marker == "#c" and index + 2 < source.length() \
+				and source.substr(index + 2, 1) == "(":
+			var close_index := source.find(")", index + 3)
+			if close_index >= 0:
+				var payload := source.substr(index + 3, close_index - index - 3)
+				_flush_rich_run(result, buffer, style)
+				buffer = ""
+				if payload == "":
+					if not stack.is_empty():
+						style = stack.pop_back()
+					else:
+						style["link"] = ""
+				else:
+					stack.append(style.duplicate(true))
+					style["link"] = payload
+				index = close_index + 1
+				continue
+
+		if marker == "#c" or marker == "#C":
+			var color_tag := _read_rich_hex(source, index + 2)
+			if int(color_tag["len"]) > 0:
+				_flush_rich_run(result, buffer, style)
+				buffer = ""
+				style["color"] = _color_from_argb(int(color_tag["argb"]))
+				index += 2 + int(color_tag["len"])
+				continue
+
+		if marker == "#e" or marker == "#E":
+			var edge_tag := _read_rich_hex(source, index + 2)
+			if int(edge_tag["len"]) > 0:
+				_flush_rich_run(result, buffer, style)
+				buffer = ""
+				style["edge"] = _color_from_argb(int(edge_tag["argb"]))
+				index += 2 + int(edge_tag["len"])
+				continue
+
+		if RICH_COLOR_CODES.has(tag):
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			style["color"] = _color_from_argb(int(RICH_COLOR_CODES[tag]))
+			index += 2
+			continue
+
+		if marker == "#f":
+			var digits := 0
+			while digits < 2 and index + 2 + digits < source.length():
+				var digit := source.substr(index + 2 + digits, 1)
+				if digit < "0" or digit > "9":
+					break
+				digits += 1
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			if digits == 0:
+				style["font_size"] = 0
+			else:
+				style["font_size"] = source.substr(index + 2, digits).to_int()
+			index += 2 + digits
+			continue
+
+		if marker == "#P":
+			var align_digit := 8
+			if index + 2 < source.length():
+				var digit := source.substr(index + 2, 1)
+				if digit >= "0" and digit <= "9":
+					align_digit = mini(digit.to_int(), 8)
+					index += 1
+			_rich_align_bits = int(RICH_ALIGN_BITS[align_digit])
+			_rich_has_align = true
+			index += 2
+			continue
+
+		if marker == "#u" or marker == "#U":
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			style["underline"] = not bool(style["underline"])
+			index += 2
+			continue
+
+		if marker == "#b":
+			_flush_rich_run(result, buffer, style)
+			buffer = ""
+			index += 2
+			var digits := 0
+			while digits < 3 and index < source.length():
+				var digit := source.substr(index, 1)
+				if digit < "0" or digit > "9":
+					break
+				digits += 1
+				index += 1
+			continue
+
+		if marker == "#F" and index + 2 < source.length():
+			var next_hash := source.find("#", index + 2)
+			index = source.length() if next_hash < 0 else next_hash + 1
+			continue
+
+		buffer += "#"
+		index += 1
+
+	_flush_rich_run(result, buffer, style)
 		if marker == "#b":
 			_flush_rich_run(result, buffer, style)
 			buffer = ""

@@ -362,6 +362,13 @@ static func decode_image(raw: Dictionary, textures: Array = []) -> Dictionary:
 	if raw.get("param_0x24_raw_u8") != null:
 		image_alpha = clampf(number(raw["param_0x24_raw_u8"], 255.0) / 255.0, 0.0, 1.0)
 
+	# `param_0x24_raw_u8` is the per-image alpha byte (0..255), not hue or
+	# saturation. Treating 255 as "255% saturation" oversaturated every GUI
+	# image, and treating alpha=0 overlays as visible darkened the whole frame.
+	var image_alpha := 1.0
+	if raw.get("param_0x24_raw_u8") != null:
+		image_alpha = clampf(number(raw["param_0x24_raw_u8"], 255.0) / 255.0, 0.0, 1.0)
+
 	result["source_rect"] = source
 	result["destination_rect"] = destination
 	result["color_or_flags_u32"] = integer(raw.get("color_or_flags_u32", 0xffffffff)) & 0xffffffff
@@ -375,6 +382,7 @@ static func decode_image(raw: Dictionary, textures: Array = []) -> Dictionary:
 	result["uv_density"] = density
 	result["saturation"] = saturation
 	result["hue"] = hue
+	result["image_alpha"] = image_alpha
 	result["image_alpha"] = image_alpha
 	result["tile_rect"] = rect_edges(raw.get("tile_rect", raw.get("_gui_tile_rect", source)))
 	return result
